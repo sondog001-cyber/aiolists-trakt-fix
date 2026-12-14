@@ -1714,3 +1714,146 @@ replaceOnce(
 );
 
 console.log('Applied AIOMetadata bridge to live API catalog route successfully.');
+
+// 24) Bound dependency latency and retain last successful recommendation pools.
+(function installReliabilityPatch(fs) {
+ const root='/usr/src/app/';
+ const p=root+'src/integrations/trakt.js';
+ let s=fs.readFileSync(p,'utf8');
+ function replace(s,a,b){if(!s.includes(a))throw Error('Reliability target missing: '+a.slice(0,100));return s.replace(a,b);}
+ const helper=String.raw`
+const recCache = new Map();
+const REC_MAX_AGE = 24 * 60 * 60 * 1000;
+function recKey(userConfig, listId, genre) {
+  if (!userConfig.traktUuid || !userConfig.traktAccessToken) return null;
+  return require('crypto').createHash('sha256').update(JSON.stringify([userConfig.traktUuid,userConfig.upstashUrl||'',userConfig.upstashToken||'',listId,genre||''])).digest('hex');
+}
+async function fetchReliableRecommendations({requestUrl,headers,params,userConfig,listId,genre,effectiveItemTypeForEndpoint,isMetadataCheck}) {
+  const key=recKey(userConfig,listId,genre);
+  let authFailed=false, refreshed=false;
+  const wanted=effectiveItemTypeForEndpoint==='series'?'shows':'movies';
+  const validEntries=(data,filterGenre=false)=>Array.isArray(data)?data.filter(entry=>{
+    if(!entry || (wanted==='movies' && (entry.show || ['show','episode','season'].includes(entry.type))) || (wanted==='shows' && (entry.movie || entry.type==='movie')))return false;
+    const item=(wanted==='shows'?entry.show:entry.movie)||entry;
+    return item.title && (item.ids?.imdb||item.ids?.tmdb) && (!filterGenre||!genre||item.genres?.includes(genre.toLowerCase().replace(/\s+/g,'-')));
+  }):[];
+  async function get(url,query) {
+    try {
+      let response=await axios.get(url,{headers,params:query,timeout:5000,validateStatus:()=>true});
+      if(response.status===401 && !refreshed){
+        refreshed=true;
+        if(await refreshTraktToken(userConfig)){
+          headers.Authorization='Bearer '+userConfig.traktAccessToken;
+          response=await axios.get(url,{headers,params:query,timeout:5000,validateStatus:()=>true});
+        }
+      }
+      if(response.status===401||response.status===403)authFailed=true;
+      console.log('[TRAKT RELIABILITY]',listId,response.status);
+      return response.status>=200&&response.status<300?response.data:null;
+    }catch(e){console.warn('[TRAKT RELIABILITY] request failed',e.code||'network');return null;}
+  }
+  let entries=validEntries(await get(requestUrl,params));
+  if(!entries.length&&!authFailed){
+    const lists=await get(TRAKT_API_URL+'/users/me/smart-lists');
+    const matches=Array.isArray(lists)?lists.filter(l=>l?.source==='recommendations'&&(l.media_type===wanted||l.media_type==='media')):[];
+    for(const match of matches.slice(0,2)){
+      const id=match.ids?.slug||match.ids?.trakt;
+      if(!id)continue;
+      entries=validEntries(await get(TRAKT_API_URL+'/smart-lists/'+encodeURIComponent(id)+'/items',{page:1,limit:100,extended:'full'}),true);
+      if(entries.length||authFailed)break;
+    }
+  }
+  if(entries.length){
+    if(key&&!isMetadataCheck){
+      recCache.delete(key);recCache.set(key,{entries,at:Date.now()});
+      while(recCache.size>100)recCache.delete(recCache.keys().next().value);
+    }
+    return entries;
+  }
+  if(authFailed){if(key)recCache.delete(key);return [];}
+  const cached=key&&recCache.get(key);
+  if(cached&&Date.now()-cached.at<REC_MAX_AGE){
+    console.warn('[TRAKT RELIABILITY] serving last successful pool',listId);
+    return cached.entries;
+  }
+  if(key)recCache.delete(key);
+  return [];
+}
+`;
+ s=replace(s,"async function fetchTraktListItems(",helper+"\nasync function fetchTraktListItems(");
+ const start=s.indexOf("    if (requestUrl) {");
+ const end=s.indexOf("      if (listId.startsWith('trakt_recommendations_') && !isMetadataCheck)",start);
+ if(start<0||end<start||!s.slice(start,end).includes("smart-list fallback failed"))throw Error('Unexpected request block');
+ s=s.slice(0,start)+String.raw`    if (requestUrl && listId.startsWith('trakt_recommendations_')) {
+      rawTraktEntries=await fetchReliableRecommendations({requestUrl,headers,params,userConfig,listId,genre,effectiveItemTypeForEndpoint,isMetadataCheck});
+    } else if(requestUrl) {
+      let response=await axios.get(requestUrl,{headers,params,timeout:5000,validateStatus:()=>true});
+      if(response.status===401&&!isPublicImport&&headers.Authorization&&await refreshTraktToken(userConfig)){
+        headers.Authorization='Bearer '+userConfig.traktAccessToken;
+        response=await axios.get(requestUrl,{headers,params,timeout:5000,validateStatus:()=>true});
+      }
+      if(response.status>=200&&response.status<300&&Array.isArray(response.data))rawTraktEntries=response.data;
+    }
+
+`+s.slice(end);
+ // Refresh directly on a rejected token; serialize rotation within this process.
+ s=replace(s,"async function refreshTraktToken(userConfig) {",String.raw`const refreshInFlight = new Map();
+async function refreshTraktToken(userConfig) {
+  const token=userConfig.traktRefreshToken;
+  if(!token)return false;
+  const key=require('crypto').createHash('sha256').update(JSON.stringify([token,userConfig.traktUuid||'',userConfig.upstashUrl||'',userConfig.upstashToken||''])).digest('hex');
+  let pending=refreshInFlight.get(key);
+  if(!pending){
+    pending=(async()=>{
+      if(!await performTraktRefresh(userConfig))return null;
+      return {traktAccessToken:userConfig.traktAccessToken,traktRefreshToken:userConfig.traktRefreshToken,traktExpiresAt:userConfig.traktExpiresAt};
+    })();
+    refreshInFlight.set(key,pending);
+    pending.finally(()=>refreshInFlight.delete(key)).catch(()=>{});
+  }
+  try{const tokens=await pending;if(!tokens)return false;Object.assign(userConfig,tokens);return true;}
+  catch(e){console.warn('[TRAKT AUTH] refresh failed',e.code||'unknown');return false;}
+}
+async function performTraktRefresh(userConfig) {`);
+ s=replace(s,"grant_type: 'refresh_token'\n    });","grant_type: 'refresh_token'\n    }, {timeout:5000});");
+ s=replace(s,"if (response.status === 200 && response.data) {\n      const newTokens", "if (response.status === 200 && response.data?.access_token && response.data?.refresh_token && Number(response.data.expires_in)>0) {\n      const newTokens");
+ const invalidStart=s.indexOf("    if (error.response?.status === 401) {",s.indexOf("async function performTraktRefresh"));
+ const invalidEnd=s.indexOf("    return false;",invalidStart);
+ if(invalidStart<0||invalidEnd<invalidStart)throw Error('Refresh error target missing');
+ s=s.slice(0,invalidStart)+"    console.warn('[TRAKT AUTH] refresh rejected',error.response?.status||error.code||'unknown');\n"+s.slice(invalidEnd);
+ s=s.replaceAll("Date.now() >= new Date(userConfig.traktExpiresAt).getTime()","Date.now() + 60000 >= new Date(userConfig.traktExpiresAt).getTime()");
+ fs.writeFileSync(p,s);
+ for(const f of ['src/addon/addonBuilder.js','src/routes/api.js']){
+   const path=root+f;let t=fs.readFileSync(path,'utf8');
+   t=replace(t,"const results = new Array(items.length);","const results = items.slice();\n  const deadline = Date.now() + 3500;");
+   t=replace(t,"if (index >= items.length) return;","if (index >= items.length || Date.now() >= deadline) return;");
+   t=replace(t,"const response = await axios.get(url, {\n          timeout: 10000,","const response = await axios.get(url, {\n          timeout: Math.max(1, Math.min(1500, deadline - Date.now())),");
+   t=replace(t,"error: error.message\n        });","error: error.code || 'metadata unavailable'\n        });");
+   // Existing watchlist baseline enrichment is optional too.
+   t=t.replaceAll("await enrichItemsWithMetadata(itemsResult.allItems, metadataSource, hasTmdbOAuth, tmdbLanguage, tmdbBearerToken)\n", "await enrichItemsWithMetadata(itemsResult.allItems, metadataSource, hasTmdbOAuth, tmdbLanguage, tmdbBearerToken).catch(() => itemsResult.allItems)\n");
+   if(f.endsWith('api.js')){
+      t=replace(t,"  router.post('/:configHash/trakt/recommendation-smart-lists/init',",String.raw`  router.get('/:configHash/trakt/health', async (req,res) => {
+    res.set('Cache-Control','no-store');
+    let auth='unavailable', trakt='not_checked', metadata='not_configured';
+    try{
+      if(await initTraktApi(req.userConfig)){
+        auth='initialized';
+        const response=await axios.get('https://api.trakt.tv/users/settings',{
+          headers:{'trakt-api-version':'2','trakt-api-key':TRAKT_CLIENT_ID,Authorization:'Bearer '+req.userConfig.traktAccessToken},
+          timeout:5000,validateStatus:()=>true});
+        trakt=response.status;
+      }
+    }catch(e){trakt='unreachable';}
+    if(AIOMETA_USER_UUID){
+      try{
+        const response=await axios.get(AIOMETA_BASE_URL+'/stremio/'+encodeURIComponent(AIOMETA_USER_UUID)+'/manifest.json',{timeout:3500,validateStatus:()=>true});
+        metadata=response.status;
+      }catch(e){metadata='unreachable';}
+    }
+    res.json({addon:'ok',auth,trakt,metadata});
+  });
+  router.post('/:configHash/trakt/recommendation-smart-lists/init',`);
+   }
+   fs.writeFileSync(path,t);
+ }
+})(fs);
